@@ -9511,9 +9511,12 @@ function createLocationChaise(client, qte, notes=''){
   
   // ─── CRÉER AUTOMATIQUEMENT UNE VENTE DE SERVICE ───
   // Trouver le compte "Vente Studio"
+  // Priorité au compte dédié « Location Chaises » ; sinon ancien comportement (compte Studio)
   let compte_vente_studio = null;
   if(S.comptes && Array.isArray(S.comptes)){
-    compte_vente_studio = S.comptes.find(c => c.nom && c.nom.toLowerCase().includes('studio'));
+    const _bid = getBid();
+    compte_vente_studio = S.comptes.find(c => c.nom && c.nom.toLowerCase().includes('chaise') && (!c.bid || c.bid==_bid))
+      || S.comptes.find(c => c.nom && c.nom.toLowerCase().includes('studio'));
   }
   
   const vs_id = Math.max(...(S.ventes_services||[]).map(v=>v.id||0), 0) + 1;
@@ -9534,6 +9537,8 @@ function createLocationChaise(client, qte, notes=''){
   
   if(!S.ventes_services) S.ventes_services = [];
   S.ventes_services.push(vente_service);
+  // Créditer réellement le compte choisi (avant, le solde n'était pas mis à jour)
+  if(compte_vente_studio) crediterCompte(compte_vente_studio.id, loc.montant);
   
   saveLocal(S);
   saveToFirebase(S);
