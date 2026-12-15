@@ -3648,6 +3648,19 @@ function getDepensesBoutique(bid){
   return (S.depenses||[]).filter(d => d.bid == bid || (!d.bid && bid == (S.boutiques[0]?.id||1)));
 }
 
+// ─── Règles comptables des dépenses (SYSCOHADA) ───
+// Un remboursement de capital d'emprunt ou un règlement de dette fournisseur n'est PAS une charge :
+// il réduit une dette. Seuls les intérêts sont une charge (financière).
+function estServiceDette(d){ return !!d && (d.cat==='Remboursement emprunt' || d.cat==='Règlement dette'); }
+function compteDepense(d){
+  if(d && d.cat==='Remboursement emprunt') return {num:'162',lib:'Remboursement emprunt'};
+  if(d && d.cat==='Règlement dette')       return {num:'401',lib:'Règlement fournisseur'};
+  if(d && d.cat==='Intérêts emprunt')      return {num:'671',lib:'Intérêts d\'emprunt'};
+  return {num:'627',lib:'Dépense'};
+}
+// Charges réelles (hors remboursement de dettes) — à utiliser pour tout calcul de résultat/bénéfice
+function getChargesBoutique(bid){ return getDepensesBoutique(bid).filter(d=>!estServiceDette(d)); }
+
 // Filtre clients par boutique active
 function getClientsBoutique(bid){
   bid = bid || getBid();
@@ -4513,7 +4526,7 @@ function rDash(){
   const bActive = getBoutiqueActive();
   const stockB = getStockBoutique(bid);
   const ventesB = getVentesBoutique(bid);
-  const depensesB = getDepensesBoutique(bid);
+  const depensesB = getChargesBoutique(bid); // charges réelles : hors remboursements de dettes
   // Mois courant et mois précédent
   const now=new Date();
   const curM=D().slice(0,7);
@@ -25047,7 +25060,7 @@ function rKPIs(){
 
   const ventes = getVentesBoutique(bid).filter(v=>v.statut==='Payé'&&(!dateMin||v.date>=dateMin));
   const achats = getAchatsBoutique(bid).filter(a=>(!dateMin||a.date>=dateMin));
-  const depenses = getDepensesBoutique(bid).filter(d=>(!dateMin||d.date>=dateMin));
+  const depenses = getChargesBoutique(bid).filter(d=>(!dateMin||d.date>=dateMin)); // hors remboursements de dettes
   const vPrev = getVentesBoutique(bid).filter(v=>{
     if(v.statut!=='Payé') return false;
     if(sel==='mois'){
@@ -25319,7 +25332,8 @@ function renderJournal(){
     ecritures.push({date:a.date,heure:'',num:'401',libelle:'Fournisseur — '+(gf(a.fid)?gf(a.fid).nom:'?'),debit:0,credit:a.mt,ref:'A'+a.id});
   });
   getDepensesBoutique(bid).filter(d=>d.date&&d.date.startsWith(curM)).forEach(d=>{
-    ecritures.push({date:d.date,heure:'',num:'627',libelle:'Dépense — '+(d.cat||d.four||'?'),debit:d.mt,credit:0,ref:'D'+d.id});
+    const _c=compteDepense(d);
+    ecritures.push({date:d.date,heure:'',num:_c.num,libelle:(_c.num==='627'?'Dépense — '+(d.cat||d.four||'?'):_c.lib+(d.four?' — '+d.four:'')),debit:d.mt,credit:0,ref:'D'+d.id});
     ecritures.push({date:d.date,heure:'',num:'531',libelle:'Sortie caisse',debit:0,credit:d.mt,ref:'D'+d.id});
   });
   (S.salaires||[]).filter(s=>s.date&&s.date.startsWith(curM)).forEach(s=>{
@@ -25363,7 +25377,9 @@ function renderResultat(){
   const vCredit = getVentesBoutique(bid).filter(v=>v.statut==='Non payé'&&v.date&&v.date.startsWith(curY));
   const svcs = (S.ventes_services||[]).filter(_x=>!_x._deleted).filter(v=>v.statut==='Payé'&&v.date&&v.date.startsWith(curY));
   const achats = getAchatsBoutique(bid).filter(a=>a.date&&a.date.startsWith(curY));
-  const deps = getDepensesBoutique(bid).filter(d=>d.date&&d.date.startsWith(curY));
+  const depsAll = getDepensesBoutique(bid).filter(d=>d.date&&d.date.startsWith(curY));
+  const deps = depsAll.filter(d=>!estServiceDette(d)&&d.cat!=='Intérêts emprunt');
+  const depsInt = depsAll.filter(d=>d.cat==='Intérêts emprunt');
   const revs = (S.revenus||[]).filter(r=>r.date&&r.date.startsWith(curY));
   const sals = (S.salaires||[]).filter(s=>s.date&&s.date.startsWith(curY));
   const avs = (S.avances_employe||[]).filter(a=>a.date&&a.date.startsWith(curY));
@@ -25376,9 +25392,10 @@ function renderResultat(){
   const totalAchats = achats.reduce((s,a)=>s+a.mt,0);
   const margeBrute = totalCA - totalAchats;
   const totalDeps = deps.reduce((s,d)=>s+d.mt,0);
+  const totalInterets = depsInt.reduce((s,d)=>s+d.mt,0);
   const totalSals = sals.reduce((s,s2)=>s+s2.montant,0);
   const totalAvs = avs.reduce((s,a)=>s+a.montant,0);
-  const totalCharges = totalDeps + totalSals + totalAvs;
+  const totalCharges = totalDeps + totalInterets + totalSals + totalAvs;
   const resultatExploit = margeBrute - totalCharges;
   const txMarge = totalCA>0?Math.round(margeBrute/totalCA*100):0;
 
@@ -25402,6 +25419,7 @@ function renderResultat(){
       ${row('Achats de marchandises',totalAchats,'',true)}
       ${row('MARGE BRUTE',margeBrute,'highlight')}
       ${row('Dépenses d\'exploitation',totalDeps,'',true)}
+      ${row('Charges financières (intérêts d\'emprunt)',totalInterets,'',true)}
       ${row('Salaires versés',totalSals,'',true)}
       ${row('Avances sur salaires',totalAvs,'',true)}
       ${row('TOTAL CHARGES',totalCharges,'total')}
@@ -25420,7 +25438,9 @@ function renderBilan(){
   const bid = getBid();
   const stock = getStockBoutique(bid);
   const comptes = S.comptes||[];
-  const dettesC = (S.dettesPerso||[]).filter(d=>d.type==='client'||!d.type);
+  const dettesC = (S.dettesPerso||[]).filter(d=>!d.typeDette&&(d.type==='client'||!d.type));
+  const empruntsB = (S.dettesPerso||[]).filter(d=>d.typeDette==='emprunter'&&d.statut!=='Soldé'&&(!d.bid||d.bid==bid));
+  const totalEmprunts = empruntsB.reduce((s,d)=>s+Math.max(0,(d.montant||0)-(d.rembourse||0)),0);
   const dettesF = (S.dettesAchats||[]).filter(d=>!d._deleted);
   const valStock = stock.reduce((s,a)=>(s+(a.si||0)*(a.pa||0)),0);
   const totalCreances = dettesC.filter(d=>d.statut!=='Soldé').reduce((s,d)=>s+(d.montant||0),0);
@@ -25432,7 +25452,7 @@ function renderBilan(){
     const dejaPaye = (S.salaires||[]).filter(s2=>s2.emp_id===e.id&&s2.date&&s2.date.startsWith(D().slice(0,7))).reduce((t,s2)=>t+s2.montant,0);
     return s + Math.max(0,salBase-dejaPaye);
   },0);
-  const totalPassif = totalDettesF + totalSalsDus;
+  const totalPassif = totalDettesF + totalEmprunts + totalSalsDus;
   const capitaux = totalActif - totalPassif;
 
   const row=(label,val,cls='',indent=false)=>`<div class="bilan-row ${cls}">
@@ -25455,6 +25475,7 @@ function renderBilan(){
       <div class="bilan-section">
         <div class="bilan-title"><span>📋 PASSIF</span><span>${F(totalPassif)}</span></div>
         ${row('Dettes fournisseurs',totalDettesF,'',true)}
+        ${row('Emprunts (capital restant dû)',totalEmprunts,'',true)}
         ${row('Salaires à payer (mois en cours)',totalSalsDus,'',true)}
         ${row('TOTAL PASSIF',totalPassif,'total')}
       </div>
@@ -25474,7 +25495,7 @@ function renderTresoEtat(){
   const encaissements = getVentesBoutique(bid).filter(v=>v.statut==='Payé'&&v.date&&v.date.startsWith(curM));
   const decaissements = [
     ...getAchatsBoutique(bid).filter(a=>a.date&&a.date.startsWith(curM)).map(a=>({...a,_type:'Achat',_desc:(ga(a.aid)||{}).nom||'?'})),
-    ...getDepensesBoutique(bid).filter(d=>d.date&&d.date.startsWith(curM)).map(d=>({...d,_type:'Depense',_desc:d.cat||d.four||'?'})),
+    ...getDepensesBoutique(bid).filter(d=>d.date&&d.date.startsWith(curM)).map(d=>({...d,_type:(estServiceDette(d)?'Remb. dette':'Depense'),_desc:d.cat||d.four||'?'})),
     ...(S.salaires||[]).filter(s=>s.date&&s.date.startsWith(curM)).map(s=>({...s,_type:'Salaire',_desc:((S.employes||[]).find(e=>e.id==s.emp_id)||{}).nom||'?'})),
   ].sort((a,b)=>a.date.localeCompare(b.date));
   const totalEnc = encaissements.reduce((s,v)=>s+v.mt,0);
@@ -25524,7 +25545,8 @@ function exportJournal(){
     rows.push([a.date,'','401','Fournisseur - '+(gf(a.fid)?gf(a.fid).nom:'?'),'A'+a.id,0,a.mt]);
   });
   getDepensesBoutique(bid).filter(d=>d.date&&d.date.startsWith(curM)).forEach(d=>{
-    rows.push([d.date,'','627','Depense - '+(d.cat||d.four||'?'),'D'+d.id,d.mt,0]);
+    const _c=compteDepense(d);
+    rows.push([d.date,'',_c.num,(_c.num==='627'?'Depense - '+(d.cat||d.four||'?'):_c.lib+(d.four?' - '+d.four:'')),'D'+d.id,d.mt,0]);
     rows.push([d.date,'','531','Sortie caisse','D'+d.id,0,d.mt]);
   });
   const csv = rows.map(r=>r.map(q).join(sep)).join('\n');
@@ -26431,7 +26453,7 @@ function renderCoachAnalyse(){
   const curY = today.slice(0,4);
 
   const ventes = getVentesBoutique(bid).filter(v=>v.statut==='Payé');
-  const deps = getDepensesBoutique(bid);
+  const deps = getChargesBoutique(bid);
   const achats = getAchatsBoutique(bid);
   const sals = S.salaires||[];
 
@@ -26721,7 +26743,7 @@ function renderCoachIA(){
   const today = D();
   const curM = today.slice(0,7);
   const ventes = getVentesBoutique(bid).filter(v=>v.statut==='Payé'&&v.date&&v.date.startsWith(curM));
-  const deps = getDepensesBoutique(bid).filter(d=>d.date&&d.date.startsWith(curM));
+  const deps = getChargesBoutique(bid).filter(d=>d.date&&d.date.startsWith(curM));
   const achats = getAchatsBoutique(bid).filter(a=>a.date&&a.date.startsWith(curM));
   const caM = ventes.reduce((s,v)=>s+v.mt,0);
   const depsM = deps.reduce((s,d)=>s+d.mt,0);
