@@ -14811,8 +14811,8 @@ function _aioCollect(){
   });
   const reglements=[];
   (S.depenses||[]).filter(d=>!d._deleted).forEach(d=>{
-    const reg=d.cat==='Règlement dette', n=d.notes||'', i=n.indexOf(' · ');
-    push({id:d.id,edit:'depense',type:reg?'dette_paiement':'depense',date:d.date,heure:d.heure,ts:d.ts||0,bid:d.bid,desc:reg?'Règlement dette':(d.cat||'Dépense'),tiers:d.four||'',compte:d.mode||'',mt:+d.mt||0,note:reg?(i>=0?n.slice(i+3):''):n});
+    const reg=d.cat==='Règlement dette', remb=d.cat==='Remboursement emprunt', n=d.notes||'', i=n.indexOf(' · ');
+    push({id:d.id,edit:'depense',type:(reg||remb)?'dette_paiement':'depense',date:d.date,heure:d.heure,ts:d.ts||0,bid:d.bid,desc:reg?'Règlement dette':(d.cat||'Dépense'),tiers:d.four||'',compte:d.mode||'',mt:+d.mt||0,note:reg?(i>=0?n.slice(i+3):''):n});
     if(reg) reglements.push(d);
   });
   (S.fournisseurs||[]).filter(f=>!f._deleted).forEach(f=>{
