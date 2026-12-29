@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Christ Media">
-<title>Christ Media — All-in-One V11.2</title>
+<title>Christ Media — All-in-One V11.3</title>
 
 <!-- Démarrage V2 : dépendances asynchrones avec délais limités et CDN de secours.
      Firebase Database est chargé après Firebase App. Les fonctions locales
@@ -98,7 +98,12 @@
     return load('FirebaseDatabase',[
       'https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js',
       'https://cdn.jsdelivr.net/npm/firebase@9.23.0/firebase-database-compat.js'
-    ],function(){return !!(window.firebase&&typeof window.firebase.database==='function');});
+    ],function(){return !!(window.firebase&&typeof window.firebase.database==='function');}).then(function(okDb){
+      return load('FirebaseAuth',[
+        'https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js',
+        'https://cdn.jsdelivr.net/npm/firebase@9.23.0/firebase-auth-compat.js'
+      ],function(){return !!(window.firebase&&typeof window.firebase.auth==='function');}).then(function(){return okDb;});
+    });
   });
   Promise.all([charts,scanner,barcode,window.cmFirebaseReady]).then(function(results){
     if(results.some(function(ok){return !ok;}))notice('Certaines fonctions en ligne sont indisponibles. Les données locales sont conservées. Rechargez la page quand la connexion est rétablie.',false);
@@ -2005,7 +2010,9 @@ function initFirebase(){
       }
       db = firebase.database();
       fbReady = true;
-      resolve(true);
+      if(typeof firebase.auth==='function'){
+        const stop=firebase.auth().onAuthStateChanged(()=>{stop();resolve(true);},()=>resolve(true));
+      }else resolve(true);
     }catch(e){console.warn('Firebase init error:',e);resolve(false);}
   });
 }
@@ -3307,6 +3314,10 @@ async function startFirebaseSync(){
   // Attente bornée du SDK ; sinon démarrage local existant.
   if(window.cmFirebaseReady) await window.cmFirebaseReady;
   const ok=await initFirebase();
+  // Session ancienne sans compte Firebase : redemander la connexion (données locales conservées)
+  if(ok && navigator.onLine && typeof firebase.auth==='function' && S.session?.uid && !firebase.auth().currentUser){
+    afficherLoginScreen();
+  }
   if(ok){
     if(navigator.onLine){
       setSyncStatus('syncing','Chargement cloud...');
@@ -12138,119 +12149,66 @@ function afficherLoginScreen(){
   },100);
 }
 
-function connexionEmail(){
+// ─── CONNEXION PAR FIREBASE AUTHENTICATION ───
+async function _empreinte(email, mdp){
+  const enc=new TextEncoder();
+  const cle=await crypto.subtle.importKey('raw',enc.encode(mdp),'PBKDF2',false,['deriveBits']);
+  const bits=await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',salt:enc.encode('cm:'+email),iterations:100000},cle,256);
+  return Array.from(new Uint8Array(bits),o=>o.toString(16).padStart(2,'0')).join('');
+}
+
+async function connexionEmail(){
   const email=(document.getElementById('login-email')?.value||'').trim().toLowerCase();
   const password=(document.getElementById('login-password')?.value||'');
   const errEl=document.getElementById('login-err');
-  if(!email||!password){
-    if(errEl){errEl.textContent='Veuillez remplir tous les champs.';errEl.style.display='block';}
-    return;
-  }
-
-  // ── DEBUG léger ──
-  const fbStatus = fbReady ? 'Firebase OK' : 'Firebase non prêt';
-  if(errEl){
-    errEl.style.color='var(--text3)';
-    errEl.textContent=`Connexion en cours… (${fbStatus})`;
-    errEl.style.display='block';
-  }
-
-  // ── Trouver l'utilisateur dans toutes les sources disponibles ──
-  function _trouverUser(liste){
-    return (liste||[]).find(u=>{
-      if(u.actif===false) return false;
-      if((u.email||'').toLowerCase()!==email) return false;
-      return String(u.password||'')===password||String(u.pin||'')===password;
-    });
-  }
-
-  // ── LOCAL EN PRIORITÉ : si l'utilisateur est dans localStorage, on connecte immédiatement
-  // Firebase est utilisé en arrière-plan pour synchro, pas pour bloquer la connexion
-  let u=_trouverUser(S.utilisateurs);
-  if(!u) u=_trouverUser(defaultData.utilisateurs);
-
-  if(u){
-    // Connexion locale réussie → ouvrir la session immédiatement
-    if(errEl){errEl.style.color='';errEl.style.display='none';}
-    _ouvrirSession(u);
-    // Sync Firebase en arrière-plan (sans bloquer)
-    if(fbReady && navigator.onLine && db){
-      db.ref('christmedia/data/utilisateurs').once('value').then(snap=>{
-        const fbUsers=snap.val();
-        if(Array.isArray(fbUsers)&&fbUsers.length>0){S.utilisateurs=fbUsers;saveLocal(S);}
-      }).catch(()=>{});
-    }
-    return;
-  }
-
-  // Pas trouvé en local → tenter Firebase (nouvel appareil sans données locales)
-  if(fbReady && navigator.onLine){
-    const btnLogin=document.querySelector('.login-btn');
-    if(btnLogin){btnLogin.disabled=true;}
-    _connexionViaFirebase(email, password, errEl, btnLogin);
-    return;
-  }
-
-  if(!u){
-    if(errEl){errEl.style.color='';errEl.textContent='Email ou mot de passe incorrect.';errEl.style.display='block';}
-    const pwEl=document.getElementById('login-password');
-    if(pwEl){pwEl.value='';pwEl.focus();}
-    setTimeout(()=>{if(errEl)errEl.style.display='none';},4000);
-    return;
-  }
-
-  if(errEl){errEl.style.color='';errEl.style.display='none';}
-  _ouvrirSession(u);
-}
-
-async function _connexionViaFirebase(email, password, errEl, btnLogin){
-  let u=null;
+  const btn=document.querySelector('.login-btn');
+  const dire=(t)=>{if(errEl){errEl.textContent=t;errEl.style.display='block';}};
+  if(!email||!password) return dire('Veuillez remplir tous les champs.');
+  const trouver=(l)=>(l||[]).find(u=>(u.email||'').toLowerCase()===email);
+  if(btn)btn.disabled=true;
+  dire('Connexion en cours…');
   try{
-    if(fbReady && db){
-      if(errEl){errEl.textContent='Connexion Firebase… (réseau lent possible)';errEl.style.display='block';}
-      const fbPromise=db.ref('christmedia/data/utilisateurs').once('value');
-      // Timeout 15s pour connexions lentes (Togo)
-      const snap=await Promise.race([fbPromise, new Promise((_,r)=>setTimeout(()=>r(new Error('timeout')),15000))]);
-      const fbUsers=snap.val();
-      if(Array.isArray(fbUsers)&&fbUsers.length>0){
-        S.utilisateurs=fbUsers; saveLocal(S);
-        u=(fbUsers||[]).find(x=>{
-          if(x.actif===false) return false;
-          if((x.email||'').toLowerCase()!==email) return false;
-          return String(x.password||'')===password||String(x.pin||'')===password;
-        });
+    if(window.cmFirebaseReady) await Promise.race([window.cmFirebaseReady,new Promise(r=>setTimeout(r,8000))]);
+    if(!fbReady) await initFirebase();
+    const auth=(window.firebase&&typeof firebase.auth==='function'&&fbReady)?firebase.auth():null;
+    let enLigne=!!auth&&navigator.onLine;
+    if(enLigne){
+      try{
+        await Promise.race([auth.signInWithEmailAndPassword(email,password),
+          new Promise((_,r)=>setTimeout(()=>r({code:'auth/network-request-failed'}),20000))]);
+      }catch(e){
+        if(e.code!=='auth/network-request-failed'){
+          return dire(e.code==='auth/too-many-requests'?'Trop d’essais. Réessayez dans quelques minutes.':'Email ou mot de passe incorrect.');
+        }
+        enLigne=false;
       }
     }
-  }catch(e){
-    console.warn('Firebase login:',e.message);
-    // Timeout → fallback compte admin intégré
-    if(e.message==='timeout'){
-      const adminSecours=defaultData.utilisateurs.find(x=>{
-        if((x.email||'').toLowerCase()!==email) return false;
-        return String(x.password||'')===password||String(x.pin||'')===password;
-      });
-      if(adminSecours){
-        console.log('[LOGIN] Timeout Firebase — connexion via compte admin intégré');
-        if(btnLogin){btnLogin.disabled=false;}
-        if(errEl){errEl.style.color='var(--amber)';errEl.textContent='⚠️ Firebase lent — connexion locale.';errEl.style.display='block';}
-        setTimeout(()=>{if(errEl)errEl.style.display='none';},3000);
-        _ouvrirSession(adminSecours);
-        return;
-      }
+    let u=trouver(S.utilisateurs);
+    if(enLigne){
+      try{
+        const liste=(await db.ref('christmedia/data/utilisateurs').once('value')).val();
+        if(Array.isArray(liste)&&liste.length){S.utilisateurs=liste;u=trouver(liste);}
+      }catch(e){console.warn('Utilisateurs:',e.message);}
     }
+    if(!u) u=trouver(defaultData.utilisateurs);
+    if(!u||u.actif===false){
+      if(enLigne) await auth.signOut();
+      return dire('Compte non autorisé dans l’application. Contactez l’administrateur.');
+    }
+    const cle='cm_hl_'+email;
+    if(enLigne){
+      localStorage.setItem(cle,await _empreinte(email,password));
+    }else if(localStorage.getItem(cle)!==await _empreinte(email,password)){
+      return dire('Hors ligne : mot de passe incorrect, ou première connexion à faire avec Internet.');
+    }
+    if(errEl)errEl.style.display='none';
+    _ouvrirSession(u);
+    saveLocal(S);
+    // Redémarrer pour que la synchronisation parte avec le compte connecté
+    if(enLigne) setTimeout(()=>location.reload(),600);
+  }finally{
+    if(btn)btn.disabled=false;
   }
-  if(btnLogin){btnLogin.disabled=false;}
-  if(!u){
-    const msg = (S.utilisateurs&&S.utilisateurs.some(x=>(x.email||'').toLowerCase()===email))
-      ? 'Mot de passe incorrect. Réessayez.'
-      : "Email inconnu. Contactez l'administrateur.";
-    if(errEl){errEl.textContent=msg;errEl.style.display='block';}
-    const pwEl=document.getElementById('login-password');
-    if(pwEl){pwEl.value='';pwEl.focus();}
-    setTimeout(()=>{if(errEl)errEl.style.display='none';},4000);
-    return;
-  }
-  _ouvrirSession(u);
 }
 
 function _ouvrirSession(u){
@@ -12505,6 +12463,7 @@ function doLogout(){
   if(S.session?.uid) enregistrerConnexion(S.session, 'deconnexion');
   S.session={uid:null,role:null,nom:null};
   saveLocal(S);
+  if(window.firebase&&typeof firebase.auth==='function'&&fbReady) firebase.auth().signOut().catch(()=>{});
   // Réafficher tous les menus et nettoyer
   document.querySelectorAll('.ni[data-page],.mn-dd-item,.admin-only').forEach(el=>el.style.display='');
   const empCss=document.getElementById('employe-css');
