@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Christ Media">
-<title>Christ Media — All-in-One V11.3</title>
+<title>Christ Media — All-in-One V11.4</title>
 
 <!-- Démarrage V2 : dépendances asynchrones avec délais limités et CDN de secours.
      Firebase Database est chargé après Firebase App. Les fonctions locales
@@ -12487,7 +12487,11 @@ async function initAuth(){
     return null;
   })();
   const sess = (S.session && S.session.uid) ? S.session : sessionLocale;
-  if(!sess || !sess.uid){
+  // En ligne, une ancienne session sans compte Firebase correspondant ne suffit plus
+  const compte = (fbReady && window.firebase && typeof firebase.auth==='function') ? firebase.auth().currentUser : undefined;
+  const aReconnecter = navigator.onLine && compte!==undefined && sess && sess.uid &&
+    (!compte || (compte.email||'').toLowerCase()!==(sess.email||'').toLowerCase());
+  if(!sess || !sess.uid || aReconnecter){
     afficherLoginScreen();
   }else{
     if(!S.session || !S.session.uid) S.session = sess; // restaurer si perdu
